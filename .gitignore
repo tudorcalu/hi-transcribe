@@ -1,0 +1,9 @@
+.venv/
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+output/
+HI6000SeriesVideos/
+HI6000SeriesVideos.zip
+d
