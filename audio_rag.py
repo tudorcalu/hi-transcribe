@@ -580,11 +580,16 @@ def answer_query(
     vector_store_id: str,
     model: str = "gpt-6.1-terra",
     source_type: str = "all",
+    root_dir: str | None = None,
+    directory: str | None = None,
+    subdirectory: str | None = None,
+    relative_dir: str | None = None,
+    extra_filters: dict[str, str] | None = None,
     max_results: int = 8,
     score_threshold: float = 0.25,
     reasoning_effort: str = "low",
 ) -> QueryResult:
-    """Query the OpenAI Vector Store with strict transcript-only grounding and optional source_type filtering."""
+    """Query the OpenAI Vector Store with strict transcript-only grounding and optional metadata filtering."""
     file_search_tool: dict[str, Any] = {
         "type": "file_search",
         "vector_store_ids": [vector_store_id],
@@ -594,7 +599,14 @@ def answer_query(
             "score_threshold": score_threshold,
         },
     }
-    metadata_filter = vsm.build_source_type_filter(source_type)
+    metadata_filter = vsm.build_metadata_filter(
+        source_type=source_type,
+        root_dir=root_dir,
+        directory=directory,
+        subdirectory=subdirectory,
+        relative_dir=relative_dir,
+        extra_filters=extra_filters,
+    )
     if metadata_filter is not None:
         file_search_tool["filters"] = metadata_filter
 
@@ -667,12 +679,8 @@ def _save_encoding_manifest(
     return out_path
 
 
-def _require_openai_client() -> OpenAI:
-    if not os.environ.get("OPENAI_API_KEY"):
-        raise SystemExit(
-            "Error: OPENAI_API_KEY is not set. Export OPENAI_API_KEY or add it to a .env file."
-        )
-    return OpenAI()
+def _require_openai_client(api_key_env: str = "OPENAI_API_KEY", project: str | None = None) -> OpenAI:
+    return vsm.create_openai_client(api_key_env=api_key_env, project=project)
 
 
 def cmd_ingest(args: argparse.Namespace) -> int:
@@ -690,8 +698,9 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     if not assets:
         raise SystemExit(f"Error: no supported audio files found in {input_path}")
 
+    base_dir = input_path if input_path.is_dir() else input_path.parent
     print(f"Discovered {len(assets)} audio file(s) from {input_path}")
-    client = None if args.dry_run else _require_openai_client()
+    client = None if args.dry_run else _require_openai_client(args.api_key_env, args.project)
     upload_specs: list[vsm.UploadSpec] = []
 
     if not args.dry_run:
@@ -699,7 +708,9 @@ def cmd_ingest(args: argparse.Namespace) -> int:
 
     for idx, asset in enumerate(assets, start=1):
         transcript_path = transcripts_dir / f"{asset.stem}.md"
-        category = args.category or asset.audio_path.parent.name
+        path_attrs = vsm.extract_path_attributes(asset.audio_path, base_dir=base_dir)
+        if args.category:
+            path_attrs["category"] = args.category
         print(
             f"\n[{idx}/{len(assets)}] Processing audio: {asset.audio_path.name} "
             f"(sidecar srt: {asset.srt_path.name if asset.srt_path else 'none'})"
@@ -712,8 +723,8 @@ def cmd_ingest(args: argparse.Namespace) -> int:
                     file_path=transcript_path,
                     source_type=args.source_type,
                     source_file=asset.audio_path.name,
-                    category=category,
                     transcript_file=transcript_path.name,
+                    **path_attrs,
                 )
             )
             continue
@@ -746,8 +757,8 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             preview_attrs = vsm.build_file_attributes(
                 source_type=args.source_type,
                 source_file=asset.audio_path.name,
-                category=category,
                 transcript_file=transcript_path.name,
+                **path_attrs,
             )
             print(f"  -> [dry-run] Planned Vector Store metadata: {preview_attrs}")
             print("  -> [dry-run] Skipping OpenAI transcription, summary, and Vector Store upload.")
@@ -802,8 +813,8 @@ def cmd_ingest(args: argparse.Namespace) -> int:
                 file_path=transcript_path,
                 source_type=args.source_type,
                 source_file=asset.audio_path.name,
-                category=category,
                 transcript_file=transcript_path.name,
+                **path_attrs,
             )
         )
 
@@ -812,7 +823,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         return 0
 
     assert client is not None
-    existing_state = vsm.load_state(output_dir)
+    existing_state = vsm.load_state(output_dir, state_file=args.state_file)
     vs_id = args.vector_store_id or existing_state.get("vector_store_id")
     if args.new_vector_store:
         vs_id = None
@@ -827,21 +838,24 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         upload_specs,
         vector_store_name=args.vector_store_name,
         vector_store_id=vs_id,
+        skip_existing=args.skip_existing,
     )
     for rec in records:
-        print(f"  -> Uploaded {rec['filename']} (file_id={rec['file_id']}, status={rec['status']}, attrs={rec['attributes']})")
+        print(f"  -> {rec['filename']} (file_id={rec['file_id']}, status={rec['status']}, attrs={rec['attributes']})")
 
+    uploaded_only = [r for r in records if r.get("status") != "skipped_existing"]
     merged_state = vsm.merge_uploaded_file_records(
         existing_state,
         vector_store_id=vs_id,
         vector_store_name=existing_state.get("vector_store_name") or args.vector_store_name,
-        uploaded_records=records,
+        uploaded_records=uploaded_only,
         extra_fields={
             "audio_summary_model": args.model,
             "transcribe_model": args.transcribe_model,
+            "api_key_env": args.api_key_env,
         },
     )
-    state_path = vsm.save_state(output_dir, merged_state)
+    state_path = vsm.save_state(output_dir, merged_state, state_file=args.state_file)
     print(f"Vector Store ID: {vs_id}\nUpdated pipeline state: {state_path}")
     return 0
 
@@ -864,15 +878,16 @@ def _print_query_result(result: QueryResult, *, show_sources: bool) -> None:
 
 def cmd_query(args: argparse.Namespace) -> int:
     output_dir = Path(args.output_dir).resolve()
-    state = vsm.load_state(output_dir)
+    state = vsm.load_state(output_dir, state_file=args.state_file)
     vector_store_id = args.vector_store_id or state.get("vector_store_id")
     if not vector_store_id:
         raise SystemExit(
-            "Error: No vector_store_id provided and none found in output/state.json. "
+            "Error: No vector_store_id provided and none found in state file. "
             "Run `ingest` first or pass `--vector-store-id vs_...`."
         )
 
-    client = _require_openai_client()
+    client = _require_openai_client(args.api_key_env, args.project)
+    extra_filters = vsm.parse_key_value_pairs(args.filter)
 
     if args.question:
         result = answer_query(
@@ -881,6 +896,11 @@ def cmd_query(args: argparse.Namespace) -> int:
             vector_store_id=vector_store_id,
             model=args.model,
             source_type=args.source_type,
+            root_dir=args.root_dir,
+            directory=args.directory,
+            subdirectory=args.subdirectory,
+            relative_dir=args.relative_dir,
+            extra_filters=extra_filters,
             max_results=args.max_results,
             score_threshold=args.score_threshold,
             reasoning_effort=args.reasoning_effort,
@@ -890,7 +910,9 @@ def cmd_query(args: argparse.Namespace) -> int:
 
     print(
         f"Interactive Transcript Q&A (model={args.model}, vector_store={vector_store_id}, "
-        f"source_type={args.source_type})"
+        f"source_type={args.source_type}, root_dir={args.root_dir or 'any'}, "
+        f"directory={args.directory or 'any'}, subdirectory={args.subdirectory or 'any'}, "
+        f"extra_filters={extra_filters or 'none'})"
     )
     print("Type your question and press Enter (type 'exit' or 'quit' to stop).")
     while True:
@@ -909,6 +931,11 @@ def cmd_query(args: argparse.Namespace) -> int:
             vector_store_id=vector_store_id,
             model=args.model,
             source_type=args.source_type,
+            root_dir=args.root_dir,
+            directory=args.directory,
+            subdirectory=args.subdirectory,
+            relative_dir=args.relative_dir,
+            extra_filters=extra_filters,
             max_results=args.max_results,
             score_threshold=args.score_threshold,
             reasoning_effort=args.reasoning_effort,
@@ -937,6 +964,10 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Audio directory or single audio file path (default: {DEFAULT_AUDIO_DIR})",
     )
     ingest_p.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    ingest_p.add_argument("--state-file", type=Path, default=None, help="Optional isolated state JSON path")
+    ingest_p.add_argument("--api-key-env", default="OPENAI_API_KEY", help="Env var holding the OpenAI API key")
+    ingest_p.add_argument("--project", default=None, help="Optional OpenAI-Project ID header (for user/org keys)")
+    ingest_p.add_argument("--skip-existing", action="store_true", default=False, help="Skip files already in Vector Store")
     ingest_p.add_argument("--model", default=default_qa, help=f"OpenAI summary model (default: {default_qa})")
     ingest_p.add_argument(
         "--transcribe-model",
@@ -967,12 +998,25 @@ def build_parser() -> argparse.ArgumentParser:
     query_p = sub.add_parser("query", help="Ask strictly grounded questions against the Vector Store transcripts.")
     query_p.add_argument("-q", "--question", default=None, help="Single question (omit for interactive REPL)")
     query_p.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
-    query_p.add_argument("--vector-store-id", default=None, help="OpenAI Vector Store ID (defaults to output/state.json)")
+    query_p.add_argument("--state-file", type=Path, default=None, help="Optional isolated state JSON path")
+    query_p.add_argument("--api-key-env", default="OPENAI_API_KEY", help="Env var holding the OpenAI API key")
+    query_p.add_argument("--project", default=None, help="Optional OpenAI-Project ID header (for user/org keys)")
+    query_p.add_argument("--vector-store-id", default=None, help="OpenAI Vector Store ID (defaults to state file)")
     query_p.add_argument("--model", default=default_qa, help=f"OpenAI QA model (default: {default_qa})")
     query_p.add_argument(
         "--source-type",
         default="all",
         help="Filter by Vector Store metadata source_type: all, audio, video, text, or comma-separated (default: all)",
+    )
+    query_p.add_argument("--root-dir", default=None, help="Filter by top-level root_dir (e.g., HI6000SeriesManuals)")
+    query_p.add_argument("--directory", default=None, help="Filter by first-level directory (e.g., Multiparameter)")
+    query_p.add_argument("--subdirectory", default=None, help="Filter by second-level subdirectory (e.g., EU_RED)")
+    query_p.add_argument("--relative-dir", default=None, help="Filter by relative_dir (e.g., MonoParameter/EU_RED)")
+    query_p.add_argument(
+        "--filter",
+        action="append",
+        default=[],
+        help="Extra metadata filter as key=value (repeatable, e.g. --filter tag=joke)",
     )
     query_p.add_argument("--max-results", type=int, default=8, help="Max file_search chunks to retrieve")
     query_p.add_argument("--score-threshold", type=float, default=0.25, help="Min relevance score (0..1)")
